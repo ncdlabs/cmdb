@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from mcp.server.fastmcp import FastMCP
@@ -14,10 +15,11 @@ DEFAULT_BASE_URL = "https://cmdb.example.com"
 mcp = FastMCP(
     "cmdb",
     instructions=(
-        "Read-only CMDB tools for inventory browse. "
+        "CMDB inventory browse tools and limited manual writes. "
+        "Manual inventory writes use CMDB_API_TOKEN when the API requires it. "
         "Prefer cmdb_context for one-shot CI + dependency graphs. "
         "Use cmdb_by_address to resolve IPs/hostnames. "
-        "Live SSH probe is intentionally not exposed."
+        "Live SSH probes, LAN scans, settings changes, and arbitrary file writes are intentionally not exposed."
     ),
 )
 
@@ -26,10 +28,25 @@ def _base_url() -> str:
     return os.environ.get("CMDB_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
 
 
-def _get_json(path: str, params: dict[str, Any] | None = None) -> Any:
+def _request_json(
+    method: str,
+    path: str,
+    params: dict[str, Any] | None = None,
+    body: dict[str, Any] | None = None,
+) -> Any:
     url = f"{_base_url()}{path}"
-    with httpx.Client(timeout=30.0, follow_redirects=True) as client:
-        resp = client.get(url, params={k: v for k, v in (params or {}).items() if v is not None})
+    headers = {}
+    token = os.environ.get("CMDB_API_TOKEN", "").strip()
+    if token:
+        headers["X-CMDB-Token"] = token
+    with httpx.Client(timeout=30.0, follow_redirects=False) as client:
+        resp = client.request(
+            method,
+            url,
+            params={k: v for k, v in (params or {}).items() if v is not None},
+            json=body,
+            headers=headers,
+        )
         resp.raise_for_status()
         ctype = resp.headers.get("content-type", "")
         if "text/markdown" in ctype or path.endswith(".md"):
@@ -37,6 +54,10 @@ def _get_json(path: str, params: dict[str, Any] | None = None) -> Any:
         if "application/json" in ctype or resp.text[:1] in "{[":
             return resp.json()
         return resp.text
+
+
+def _get_json(path: str, params: dict[str, Any] | None = None) -> Any:
+    return _request_json("GET", path, params=params)
 
 
 def _dump(data: Any) -> str:
@@ -100,6 +121,33 @@ def cmdb_by_address(q: str) -> str:
 def cmdb_by_role(role: str) -> str:
     """List servers that declare the given roles[] entry."""
     return _dump(_get_json("/api/agent/by-role", {"role": role}))
+
+
+@mcp.tool()
+def cmdb_confirm_server_identity(item_id: str) -> str:
+    """Confirm a server currently marked unknown, promoting it to active.
+
+    This is a persistent inventory change. The CMDB may also apply its configured
+    confirmation behavior, such as setting SSH details or persisting a probe result.
+    Requires CMDB_API_TOKEN when the CMDB API has token protection enabled.
+    """
+    safe_id = quote(item_id, safe="")
+    return _dump(_request_json("POST", f"/api/items/{safe_id}/confirm"))
+
+
+@mcp.tool()
+def cmdb_add_servers(devices: list[dict[str, Any]]) -> str:
+    """Add explicitly selected server records to inventory.
+
+    Each device needs an IP address and may include id, name, hostname, ipv4,
+    ipv6, env, status, ports, ssh_user, notes, mac, and source. This writes
+    inventory files and requires CMDB_API_TOKEN when token protection is enabled.
+    """
+    if not devices:
+        raise ValueError("Select at least one device to add")
+    if len(devices) > 64:
+        raise ValueError("A maximum of 64 devices can be added per call")
+    return _dump(_request_json("POST", "/api/network/devices", body={"devices": devices}))
 
 
 def main() -> None:
