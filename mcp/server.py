@@ -1,4 +1,4 @@
-"""Thin MCP server wrapping the CMDB agent HTTP API."""
+"""MCP server for CMDB inventory browsing and management."""
 
 from __future__ import annotations
 
@@ -15,11 +15,12 @@ DEFAULT_BASE_URL = "https://cmdb.example.com"
 mcp = FastMCP(
     "cmdb",
     instructions=(
-        "CMDB inventory browse tools and limited manual writes. "
-        "Manual inventory writes use CMDB_API_TOKEN when the API requires it. "
+        "CMDB inventory browse and management tools. "
+        "Write, scan, and probe operations use CMDB_API_TOKEN when the API requires it. "
         "Prefer cmdb_context for one-shot CI + dependency graphs. "
         "Use cmdb_by_address to resolve IPs/hostnames. "
-        "Live SSH probes, LAN scans, settings changes, and arbitrary file writes are intentionally not exposed."
+        "LAN scans and live SSH probes are one-shot actions, never poll them. "
+        "CI deletion is rejected when other CIs depend on the target."
     ),
 )
 
@@ -33,13 +34,14 @@ def _request_json(
     path: str,
     params: dict[str, Any] | None = None,
     body: dict[str, Any] | None = None,
+    timeout: float = 30.0,
 ) -> Any:
     url = f"{_base_url()}{path}"
     headers = {}
     token = os.environ.get("CMDB_API_TOKEN", "").strip()
     if token:
         headers["X-CMDB-Token"] = token
-    with httpx.Client(timeout=30.0, follow_redirects=False) as client:
+    with httpx.Client(timeout=timeout, follow_redirects=False) as client:
         resp = client.request(
             method,
             url,
@@ -100,14 +102,14 @@ def cmdb_search(
 @mcp.tool()
 def cmdb_get(item_id: str) -> str:
     """Full CI detail including depends_on_resolved, dependents, and placement."""
-    return _dump(_get_json(f"/api/agent/ci/{item_id}"))
+    return _dump(_get_json(f"/api/agent/ci/{quote(item_id, safe='')}"))
 
 
 @mcp.tool()
 def cmdb_context(item_id: str, format: str = "json") -> str:  # noqa: A002
     """One-shot context bundle (CI + deps + dependents + related servers). format: json|md."""
     params = {"format": format} if format and format != "json" else None
-    data = _get_json(f"/api/agent/context/{item_id}", params)
+    data = _get_json(f"/api/agent/context/{quote(item_id, safe='')}", params)
     return _dump(data)
 
 
@@ -148,6 +150,66 @@ def cmdb_add_servers(devices: list[dict[str, Any]]) -> str:
     if len(devices) > 64:
         raise ValueError("A maximum of 64 devices can be added per call")
     return _dump(_request_json("POST", "/api/network/devices", body={"devices": devices}))
+
+
+@mcp.tool()
+def cmdb_scan_network() -> str:
+    """Run a one-shot LAN scan and return discovered hosts and changes since the last scan.
+
+    This performs network probes and may save a scan snapshot. Never invoke on a timer.
+    Requires CMDB_API_TOKEN when API token protection is enabled.
+    """
+    return _dump(_request_json("POST", "/api/network/scan", timeout=180.0))
+
+
+@mcp.tool()
+def cmdb_probe_server(item_id: str, persist: bool = False) -> str:
+    """Run one SSH probe for a server. With persist=true, write observed hardware, OS, and network fields."""
+    safe_id = quote(item_id, safe="")
+    return _dump(
+        _request_json(
+            "POST",
+            f"/api/items/{safe_id}/live",
+            params={"persist": str(persist).lower()},
+            timeout=60.0,
+        )
+    )
+
+
+@mcp.tool()
+def cmdb_get_settings() -> str:
+    """Read effective CMDB settings and deployment facts."""
+    return _dump(_get_json("/api/settings"))
+
+
+@mcp.tool()
+def cmdb_update_settings(settings: dict[str, Any]) -> str:
+    """Update PVC-backed operational settings (default SSH user, LAN CIDRs, environment, discovery and confirmation behavior)."""
+    if not settings:
+        raise ValueError("Provide at least one setting to update")
+    return _dump(_request_json("PUT", "/api/settings", body=settings))
+
+
+@mcp.tool()
+def cmdb_create_item(item: dict[str, Any]) -> str:
+    """Create a CI. Supply an id, kind (server/service/application/environment), name, and the desired inventory fields."""
+    return _dump(_request_json("POST", "/api/items", body=item))
+
+
+@mcp.tool()
+def cmdb_update_item(item_id: str, fields: dict[str, Any]) -> str:
+    """Update fields on a CI. Its id and kind are immutable; updated is set by the CMDB."""
+    if not fields:
+        raise ValueError("Provide at least one field to update")
+    safe_id = quote(item_id, safe="")
+    return _dump(_request_json("PATCH", f"/api/items/{safe_id}", body=fields))
+
+
+@mcp.tool()
+def cmdb_delete_item(item_id: str) -> str:
+    """Delete a CI YAML file. The CMDB rejects deletion while any other CI depends on it."""
+    safe_id = quote(item_id, safe="")
+    return _dump(_request_json("DELETE", f"/api/items/{safe_id}"))
 
 
 def main() -> None:

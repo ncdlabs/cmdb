@@ -1,4 +1,4 @@
-"""Agent-oriented read-only CMDB HTTP API."""
+"""Agent-oriented CMDB HTTP API."""
 
 from __future__ import annotations
 
@@ -29,8 +29,8 @@ def build_agent_router(store: CmdbStore) -> APIRouter:
         return {
             "name": "cmdb-agent-api",
             "version": "1.0.0",
-            "scope": "read-only",
-            "auth": "none",
+            "scope": "read inventory via /api/agent; guarded writes via /api/items and manual operations",
+            "auth": "read endpoints are unauthenticated; mutating endpoints require CMDB_API_TOKEN when configured",
             "openapi": "/openapi.json",
             "docs": "/docs",
             "notes": [
@@ -47,6 +47,13 @@ def build_agent_router(store: CmdbStore) -> APIRouter:
                 "GET /api/agent/by-address": "Resolve IPv4/hostname/Tailscale/SSH host → servers",
                 "GET /api/agent/by-role": "List servers declaring a role",
                 "GET /api/meta": "Inventory counts and load errors",
+                "GET /api/items": "List/filter CIs",
+                "POST /api/items": "Create CI (CMDB_API_TOKEN when configured)",
+                "PATCH /api/items/{id}": "Update CI fields (CMDB_API_TOKEN when configured)",
+                "DELETE /api/items/{id}": "Delete CI with no dependents (CMDB_API_TOKEN when configured)",
+                "POST /api/network/scan": "One-shot LAN scan (CMDB_API_TOKEN when configured)",
+                "POST /api/items/{id}/live": "One-shot SSH probe, optional persist (CMDB_API_TOKEN when configured)",
+                "GET/PUT /api/settings": "Read/update operational settings; PUT requires token when configured",
             },
             "examples": {
                 "search_k3s_servers": "/api/agent/search?kind=server&role=k3s",

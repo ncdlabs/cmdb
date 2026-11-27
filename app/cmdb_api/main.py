@@ -41,7 +41,7 @@ app = FastAPI(
         "Optional live-probe persist writes hardware/os/network into server YAML. "
         "Mutating routes (live probe, confirm identity, settings, network scan/add) require "
         "`CMDB_API_TOKEN` when that env var is set (`X-CMDB-Token` or Bearer). "
-        "Operational settings live on the PVC (`.cmdb/settings.yaml`); not MCP tools. "
+        "Operational settings live on the PVC (`.cmdb/settings.yaml`) and are exposed through MCP. "
         "LLM/tool agents should prefer `/api/agent/*` "
         "(discovery at `GET /api/agent`, OpenAPI at `/openapi.json`)."
     ),
@@ -156,7 +156,7 @@ def get_settings() -> dict[str, Any]:
     "/api/settings",
     tags=["browse"],
     summary="Update operational settings on the PVC",
-    description="Writes `.cmdb/settings.yaml`. Manual UI only — never poll. Not MCP.",
+    description="Writes `.cmdb/settings.yaml`. Manual operation only — never poll.",
     dependencies=[Depends(require_api_token)],
 )
 def put_settings(body: SettingsUpdate) -> dict[str, Any]:
@@ -195,12 +195,68 @@ def get_item(item_id: str) -> dict:
 
 
 @app.post(
+    "/api/items",
+    tags=["browse"],
+    summary="Create a configuration item",
+    dependencies=[Depends(require_api_token)],
+)
+def create_item(body: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return {"ok": True, "item": STORE.create_item(body)}
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to write inventory: {exc}") from exc
+
+
+@app.patch(
+    "/api/items/{item_id}",
+    tags=["browse"],
+    summary="Update fields on a configuration item",
+    dependencies=[Depends(require_api_token)],
+)
+def update_item(item_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return {"ok": True, "item": STORE.update_item(item_id, body)}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"CI not found: {item_id}") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to write inventory: {exc}") from exc
+
+
+@app.delete(
+    "/api/items/{item_id}",
+    tags=["browse"],
+    summary="Delete a configuration item with no dependents",
+    dependencies=[Depends(require_api_token)],
+)
+def delete_item(item_id: str) -> dict[str, Any]:
+    try:
+        return STORE.delete_item(item_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"CI not found: {item_id}") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to write inventory: {exc}") from exc
+
+
+@app.post(
     "/api/items/{item_id}/live",
     tags=["browse"],
     summary="One-shot SSH live probe",
     description=(
-        "Never call on an interval. Not part of the agent API / MCP tools. "
-        "UI Refresh omits persist. With persist=true, successful probes write "
+        "Manual one-shot operation; never call on an interval. With persist=true, successful probes write "
         "static hardware/os/network into inventory YAML (not live gauges; status unchanged)."
     ),
     dependencies=[Depends(require_api_token)],
@@ -248,8 +304,7 @@ def probe_item_live(
     summary="Confirm identity of an unconfirmed server",
     description=(
         "Promotes a server with status unknown to active and clears the default "
-        "LAN-rescan confirmation note. Manual UI action only — never poll. "
-        "Not part of the agent API / MCP tools."
+        "LAN-rescan confirmation note. Manual operation only — never poll."
     ),
     dependencies=[Depends(require_api_token)],
 )
@@ -277,7 +332,7 @@ def confirm_item_identity(item_id: str) -> dict[str, Any]:
         "Returns unknown hosts for Add plus a diff vs the last scan snapshot "
         "(added / removed / modified). Persists baseline under "
         "`.cmdb/last-network-scan.json` when writable. "
-        "Manual UI action only — never poll. Not part of the agent/MCP API."
+        "Manual one-shot operation only — never poll."
     ),
     dependencies=[Depends(require_api_token)],
 )

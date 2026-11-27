@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import ipaddress
 import json
+import re
 import subprocess
 import threading
 import time
@@ -601,6 +602,107 @@ class CmdbStore:
             return True
         except OSError:
             return False
+
+    @staticmethod
+    def _validate_ci_document(document: dict[str, Any]) -> tuple[str, str]:
+        if not isinstance(document, dict):
+            raise ValueError("CI must be an object")
+        item_id = str(document.get("id") or "").strip()
+        kind = str(document.get("kind") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", item_id) or item_id in {".", ".."}:
+            raise ValueError("id must be a safe 1-128 character filename identifier")
+        if kind not in KIND_DIRS:
+            raise ValueError(f"kind must be one of: {', '.join(KIND_DIRS)}")
+        if not isinstance(document.get("name"), str) or not document["name"].strip():
+            raise ValueError("name is required")
+        if not isinstance(document.get("status"), str) or document["status"] not in {"active", "deprecated", "planned", "unknown"}:
+            raise ValueError("status must be active, deprecated, planned, or unknown")
+        for key in ("path", "_search", "_missing_fields", "depends_on_resolved", "dependents", "placement"):
+            if key in document:
+                raise ValueError(f"'{key}' is a generated field and cannot be written")
+        try:
+            yaml.safe_dump(document, sort_keys=False)
+        except yaml.YAMLError as exc:
+            raise ValueError(f"CI contains unsupported YAML values: {exc}") from exc
+        return item_id, kind
+
+    def create_item(self, document: dict[str, Any]) -> dict[str, Any]:
+        """Create a CI YAML file in its kind directory and reload the inventory."""
+        if not self.inventory_writable():
+            raise PermissionError(f"Inventory is not writable at {self.root}")
+        item_id, kind = self._validate_ci_document(document)
+        if self.get_item(item_id):
+            raise FileExistsError(f"CI id already exists: {item_id}")
+        doc = dict(document)
+        doc["updated"] = date.today().isoformat()
+        path = self.root / KIND_DIRS[kind] / f"{item_id}.yaml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with path.open("x", encoding="utf-8") as handle:
+                yaml.safe_dump(doc, handle, sort_keys=False, allow_unicode=True)
+        except FileExistsError as exc:
+            raise FileExistsError(f"CI file already exists: {path.name}") from exc
+        self._append_audit(item_id, "MCP create", {}, doc)
+        self.reload()
+        return self.get_item(item_id) or {"id": item_id, "path": str(path.relative_to(self.root))}
+
+    def update_item(self, item_id: str, changes: dict[str, Any]) -> dict[str, Any]:
+        """Patch a CI while preserving its identity and kind-specific path."""
+        if not self.inventory_writable():
+            raise PermissionError(f"Inventory is not writable at {self.root}")
+        if not isinstance(changes, dict) or not changes:
+            raise ValueError("At least one field change is required")
+        if "id" in changes and str(changes["id"]) != item_id:
+            raise ValueError("CI id is immutable; create a new CI to change its id")
+        if any(key in changes for key in ("path", "_search", "_missing_fields", "depends_on_resolved", "dependents", "placement")):
+            raise ValueError("Generated fields cannot be changed")
+        with self._lock:
+            current = self._items.get(item_id)
+            if not current:
+                raise KeyError(item_id)
+            if "kind" in changes and changes["kind"] != current.get("kind"):
+                raise ValueError("CI kind is immutable; create a new CI to change its kind")
+            rel = str(current.get("path") or "")
+            path = (self.root / rel).resolve()
+            try:
+                path.relative_to(self.root.resolve())
+            except ValueError as exc:
+                raise ValueError("CI has an unsafe inventory path") from exc
+            before = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            if not isinstance(before, dict):
+                raise ValueError("CI inventory document is not an object")
+            after = {**before, **changes, "id": item_id, "kind": current.get("kind"), "updated": date.today().isoformat()}
+            self._validate_ci_document(after)
+            with path.open("w", encoding="utf-8") as handle:
+                yaml.safe_dump(after, handle, sort_keys=False, allow_unicode=True)
+            self._append_audit(item_id, "MCP update", before, after)
+            self.reload()
+        return self.get_item(item_id) or {"id": item_id}
+
+    def delete_item(self, item_id: str) -> dict[str, Any]:
+        """Delete a CI only when no other CI depends on it."""
+        if not self.inventory_writable():
+            raise PermissionError(f"Inventory is not writable at {self.root}")
+        with self._lock:
+            current = self._items.get(item_id)
+            if not current:
+                raise KeyError(item_id)
+            dependents = list(self._dependents.get(item_id, []))
+            if dependents:
+                raise PermissionError(f"CI is referenced by dependents: {', '.join(dependents)}")
+            rel = str(current.get("path") or "")
+            path = (self.root / rel).resolve()
+            try:
+                path.relative_to(self.root.resolve())
+            except ValueError as exc:
+                raise ValueError("CI has an unsafe inventory path") from exc
+            before = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            if not isinstance(before, dict):
+                raise ValueError("CI inventory document is not an object")
+            path.unlink()
+            self._append_audit(item_id, "MCP delete", before, {})
+            self.reload()
+        return {"ok": True, "id": item_id, "deleted": True, "path": rel}
 
     def apply_observed_specs(self, item_id: str, live: dict[str, Any]) -> dict[str, Any]:
         """Write hardware/os/network from a successful probe into server YAML, then reload.
