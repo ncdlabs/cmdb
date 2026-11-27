@@ -6,6 +6,10 @@ const STATUS_CLASS: Record<string, string> = {
   deprecated: 'badge-deprecated',
   planned: 'badge-planned',
   unknown: 'badge-unknown',
+  low: 'badge-active',
+  medium: 'badge-planned',
+  high: 'badge-deprecated',
+  critical: 'badge-deprecated',
 }
 
 export function StatusBadge({ status }: { status?: string }) {
@@ -46,7 +50,7 @@ export function CiLinkChip({ item, onSelect }: { item: CiSummary; onSelect: (id:
   )
 }
 
-export function isHttpUrl(value: string): boolean {
+function isHttpUrl(value: string): boolean {
   return /^https?:\/\//i.test(value)
 }
 

@@ -1,6 +1,6 @@
 # CMDB frontend
 
-Read-only searchable CMDB browser (FastAPI + React). Inventory YAML is baked into the image from `inventory/` (replace the sample data with your own source of truth before deploying).
+Searchable CMDB browser (FastAPI + React) for YAML inventory. Browse and agent APIs are read-only; token-guarded operator actions can add discovered servers, confirm identities, and persist observed server specifications. Inventory YAML is baked into the image from `inventory/` (replace the sample data with your own source of truth before deploying).
 
 ## Screenshots
 
@@ -10,7 +10,7 @@ Inventory values are blurred in these captures (hostnames, IPs, env names, detai
 
 ![Browse overview — results list and empty detail panel](docs/screenshots/browse-overview.jpg)
 
-Active / Deprecated tabs, search + kind/env filters, and **Rescan network**.
+Lifecycle tabs, search + kind/env filters, inventory health, and **Rescan network**.
 
 ### CI detail
 
@@ -114,6 +114,13 @@ Server detail shows a **Machine** block:
 - Static `os` / `hardware` from inventory YAML
 - **Refresh** button → one-shot `POST /api/items/{id}/live` over SSH (load, RAM used, temp, disks, uptime)
 - Never polled on an interval
+
+## Inventory health, impact, and history
+
+- **Inventory health** (`/health`) reports malformed or incomplete records, stale `updated` dates (over 365 days), missing owners, invalid lifecycle metadata, broken environment/dependency references, duplicate addresses, reviews due within 30 days, and end-of-life dates within 90 days or already passed. Findings are advisory and do not prevent browsing.
+- CI detail shows the transitive dependent chain by depth, plus field-level committed history when the inventory is in a Git worktree. Operator actions made through this app are also recorded in `.cmdb/history.jsonl` on a writable inventory volume. Direct edits outside the app appear in history when captured by Git.
+- Optional CI fields: `support_contact`, `criticality` (`low`, `medium`, `high`, `critical`), `review_by` (ISO date), and `end_of_life` (ISO date). These add reminders and context without being required for existing inventory.
+- Browse APIs: `GET /api/inventory/health`, `GET /api/items/{id}/impact`, and `GET /api/items/{id}/history`.
 
 ## LAN rescan (manual)
 

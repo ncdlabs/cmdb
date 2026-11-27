@@ -3,6 +3,8 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
   ApiAuthError,
   confirmServerIdentity,
+  fetchChangeHistory,
+  fetchDependencyImpact,
   fetchAuthStatus,
   fetchItem,
   fetchItems,
@@ -11,6 +13,8 @@ import {
   getStoredApiToken,
   type CiDetail,
   type CiSummary,
+  type ChangeHistory,
+  type DependencyImpact,
   type LiveProbe,
   type Meta,
   type Placement,
@@ -58,8 +62,9 @@ export function BrowsePage() {
   // Legacy ?status=deprecated maps to Deprecated tab
   const tabParam = searchParams.get('tab')
   const legacyStatus = searchParams.get('status')
-  const tab: 'active' | 'deprecated' =
-    tabParam === 'deprecated' || (!tabParam && legacyStatus === 'deprecated') ? 'deprecated' : 'active'
+  const tab = (['all', 'planned', 'unknown', 'deprecated'].includes(tabParam || '')
+    ? tabParam
+    : legacyStatus === 'deprecated' ? 'deprecated' : 'active') as 'all' | 'active' | 'planned' | 'unknown' | 'deprecated'
   const debouncedQ = useDebounced(q, 150)
 
   const [meta, setMeta] = useState<Meta | null>(null)
@@ -142,15 +147,10 @@ export function BrowsePage() {
 
   const envs = useMemo(() => meta?.envs || [], [meta])
 
-  const activeItems = useMemo(
-    () => items.filter((item) => item.status !== 'deprecated'),
-    [items],
-  )
-  const deprecatedItems = useMemo(
-    () => items.filter((item) => item.status === 'deprecated'),
-    [items],
-  )
-  const visibleItems = tab === 'deprecated' ? deprecatedItems : activeItems
+  const statusCounts = useMemo(() => Object.fromEntries(
+    ['active', 'planned', 'unknown', 'deprecated'].map((status) => [status, items.filter((item) => item.status === status).length]),
+  ), [items])
+  const visibleItems = tab === 'all' ? items : items.filter((item) => item.status === tab)
 
   function updateParam(key: string, value: string) {
     const next = new URLSearchParams(searchParams)
@@ -162,7 +162,7 @@ export function BrowsePage() {
   }
 
   function setTab(nextTab: 'active' | 'deprecated') {
-    updateParam('tab', nextTab === 'active' ? '' : 'deprecated')
+    updateParam('tab', nextTab === 'active' ? '' : nextTab)
   }
 
   function selectItem(id: string) {
@@ -251,6 +251,9 @@ export function BrowsePage() {
             <Link className="btn btn-secondary" to="/settings">
               Settings
             </Link>
+            <Link className="btn btn-secondary" to="/health">
+              Inventory health
+            </Link>
             {tokenRequired ? (
               <button type="button" className="btn btn-secondary" onClick={() => setTokenDialogOpen(true)}>
                 {hasSessionToken ? 'API token ✓' : 'Set API token'}
@@ -293,6 +296,9 @@ export function BrowsePage() {
               <span className="mono">{loadingList ? '…' : visibleItems.length}</span>
             </div>
             <div className="result-tabs" role="tablist" aria-label="CI lifecycle">
+              <button type="button" role="tab" aria-selected={tab === 'all'} className={`result-tab${tab === 'all' ? ' is-active' : ''}`} onClick={() => updateParam('tab', 'all')}>
+                All <span className="result-tab-count mono">{loadingList ? '…' : items.length}</span>
+              </button>
               <button
                 type="button"
                 role="tab"
@@ -302,8 +308,14 @@ export function BrowsePage() {
                 onClick={() => setTab('active')}
               >
                 Active
-                <span className="result-tab-count mono">{loadingList ? '…' : activeItems.length}</span>
+                <span className="result-tab-count mono">{loadingList ? '…' : statusCounts.active}</span>
               </button>
+              {(['planned', 'unknown'] as const).map((status) => (
+                <button key={status} type="button" role="tab" aria-selected={tab === status} className={`result-tab${tab === status ? ' is-active' : ''}`} onClick={() => updateParam('tab', status)}>
+                  {status === 'unknown' ? 'Needs review' : 'Planned'}
+                  <span className="result-tab-count mono">{loadingList ? '…' : statusCounts[status]}</span>
+                </button>
+              ))}
               <button
                 type="button"
                 role="tab"
@@ -313,18 +325,18 @@ export function BrowsePage() {
                 onClick={() => setTab('deprecated')}
               >
                 Deprecated
-                <span className="result-tab-count mono">{loadingList ? '…' : deprecatedItems.length}</span>
+                <span className="result-tab-count mono">{loadingList ? '…' : statusCounts.deprecated}</span>
               </button>
             </div>
             {listError ? <div className="error-state">{listError}</div> : null}
             {!listError && loadingList ? <div className="loading-state">Loading…</div> : null}
             {!listError && !loadingList && visibleItems.length === 0 ? (
               <div className="empty-state">
-                {tab === 'deprecated' ? 'No deprecated configuration items match.' : 'No active configuration items match.'}
+                {tab === 'all' ? 'No configuration items match.' : `No ${tab === 'unknown' ? 'items needing review' : tab + ' items'} match.`}
               </div>
             ) : null}
             {!listError && !loadingList && visibleItems.length > 0 ? (
-              <ul className="ci-list" role="tabpanel" aria-labelledby={tab === 'deprecated' ? 'tab-deprecated' : 'tab-active'}>
+              <ul className="ci-list" role="tabpanel" aria-labelledby={tab === 'deprecated' ? 'tab-deprecated' : tab === 'active' ? 'tab-active' : undefined}>
                 {visibleItems.map((item) => (
                   <li key={item.id}>
                     <button
@@ -340,6 +352,9 @@ export function BrowsePage() {
                       </div>
                       <div className="ci-row-meta">
                         <span className="mono">{item.id}</span>
+                        {item.kind === 'server' && item.addresses?.hostname ? (
+                          <span className="mono">{item.addresses.hostname}</span>
+                        ) : null}
                         {item.env ? <span>{item.env}</span> : null}
                         {item.placement_summary ? (
                           <span className={item.runtime === 'k3s' || item.placement_summary.startsWith('k3s') ? 'placement-hint is-k3s' : 'placement-hint'}>
@@ -450,6 +465,45 @@ function CiReachabilityPill({ item }: { item: { id: string; kind?: string; ssh?:
   const reach = useReachability(item.id)
   if (!isProbeableServer(item)) return null
   return <ReachabilityBadge state={reach} />
+}
+
+function CiInsights({ itemId, onSelect }: { itemId: string; onSelect: (id: string) => void }) {
+  const [impact, setImpact] = useState<DependencyImpact | null>(null)
+  const [impactError, setImpactError] = useState<string | null>(null)
+  const [history, setHistory] = useState<ChangeHistory | null>(null)
+  useEffect(() => {
+    let cancelled = false
+    setImpact(null)
+    setImpactError(null)
+    setHistory(null)
+    fetchDependencyImpact(itemId).then((value) => { if (!cancelled) setImpact(value) }).catch((err: Error) => { if (!cancelled) setImpactError(err.message) })
+    fetchChangeHistory(itemId).then((value) => { if (!cancelled) setHistory(value) }).catch((err: Error) => { if (!cancelled) setHistory({ available: false, reason: err.message }) })
+    return () => { cancelled = true }
+  }, [itemId])
+
+  return (
+    <>
+      <section className="detail-section" aria-label="Dependency impact">
+        <h4 className="detail-section-title">Dependency impact</h4>
+        {impactError ? <p className="error-state">{impactError}</p> : !impact ? <p className="muted-line">Loading impact…</p> : impact.count === 0 ? <p className="muted-line">No transitive dependents.</p> : (
+          <div className="kv">
+            <DetailRow label="Affected CIs"><span>{impact.count}</span></DetailRow>
+            {impact.levels.map((level) => <DetailRow key={level.depth} label={`Level ${level.depth}`}><div className="rel-list">{level.items.map((ci) => <CiLinkChip key={ci.id} item={ci} onSelect={onSelect} />)}</div></DetailRow>)}
+          </div>
+        )}
+      </section>
+      <section className="detail-section" aria-label="Change history">
+        <h4 className="detail-section-title">Change history</h4>
+        {!history ? <p className="muted-line">Loading committed history…</p> : !history.available ? <p className="muted-line">{history.reason}</p> : (
+          <ul className="ci-list">{(history.entries || []).map((entry, index) => <li key={entry.commit || `${entry.date}-${index}`} className="ci-row">
+            <div className="ci-row-title"><span>{entry.message || 'Inventory update'}</span><span className="mono">{entry.date.slice(0, 10)}</span></div>
+            <div className="ci-row-meta"><span>{entry.author}</span><span>Fields: {entry.fields.map((field) => field.field).join(', ') || 'none'}</span></div>
+            {entry.fields.length ? <details className="machine-hint"><summary>Field-level changes</summary><ul>{entry.fields.map((field) => <li key={field.field}><span className="mono">{field.field}</span>: {JSON.stringify(field.before) ?? '—'} → {JSON.stringify(field.after) ?? '—'}</li>)}</ul></details> : null}
+          </li>)}</ul>
+        )}
+      </section>
+    </>
+  )
 }
 
 function MachineSection({
@@ -1025,7 +1079,11 @@ function CiDetailView({
     'env',
     'path',
     'owner',
+    'support_contact',
+    'criticality',
     'updated',
+    'review_by',
+    'end_of_life',
     'notes',
     'depends_on',
     'depends_on_resolved',
@@ -1112,11 +1170,15 @@ function CiDetailView({
               <span>{String(item.owner)}</span>
             </DetailRow>
           ) : null}
+          {item.support_contact ? <DetailRow label="Support contact" copyText={String(item.support_contact)}><span>{String(item.support_contact)}</span></DetailRow> : null}
+          {item.criticality ? <DetailRow label="Criticality"><StatusBadge status={String(item.criticality)} /></DetailRow> : null}
           {item.updated != null && item.updated !== '' ? (
             <DetailRow label="Updated" copyText={String(item.updated)}>
               <span className="mono">{String(item.updated)}</span>
             </DetailRow>
           ) : null}
+          {item.review_by ? <DetailRow label="Review by"><span className="mono">{String(item.review_by)}</span></DetailRow> : null}
+          {item.end_of_life ? <DetailRow label="End of life"><span className="mono">{String(item.end_of_life)}</span></DetailRow> : null}
           {item.path ? (
             <DetailRow label="Inventory path" copyText={item.path}>
               <span className="mono">{item.path}</span>
@@ -1220,6 +1282,7 @@ function CiDetailView({
         </section>
       ) : null}
 
+      <CiInsights itemId={item.id} onSelect={onSelect} />
       <MachineSection item={item} onAuthRequired={onAuthRequired} />
     </div>
   )

@@ -103,6 +103,27 @@ def meta() -> dict:
     return STORE.meta()
 
 
+@app.get("/api/inventory/health", tags=["browse"], summary="Inventory quality and lifecycle findings")
+def inventory_health() -> dict[str, Any]:
+    return STORE.inventory_health()
+
+
+@app.get("/api/items/{item_id}/impact", tags=["browse"], summary="Transitive dependent impact")
+def item_impact(item_id: str) -> dict[str, Any]:
+    result = STORE.dependency_impact(item_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail=f"CI not found: {item_id}")
+    return result
+
+
+@app.get("/api/items/{item_id}/history", tags=["browse"], summary="Field-level committed inventory history")
+def item_history(item_id: str, limit: int = Query(20, ge=1, le=50)) -> dict[str, Any]:
+    result = STORE.change_history(item_id, limit=limit)
+    if result.get("reason") == "CI not found":
+        raise HTTPException(status_code=404, detail=f"CI not found: {item_id}")
+    return result
+
+
 @app.get(
     "/api/settings",
     tags=["browse"],

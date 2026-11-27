@@ -134,6 +134,11 @@ export type Meta = {
   error_count: number
 }
 
+export type InventoryFinding = { code: string; severity: 'error' | 'warning' | 'info'; item_id: string | null; message: string }
+export type InventoryHealth = { item_count: number; finding_count: number; counts: Record<string, number>; findings: InventoryFinding[] }
+export type DependencyImpact = { id: string; levels: { depth: number; items: CiSummary[] }[]; impacted: CiSummary[]; count: number }
+export type ChangeHistory = { available: boolean; reason: string | null; entries?: { commit?: string; date: string; author: string; message: string; fields: { field: string; before: unknown; after: unknown }[] }[] }
+
 export type AuthStatus = {
   token_required: boolean
 }
@@ -228,6 +233,18 @@ export function fetchAuthStatus(): Promise<AuthStatus> {
 
 export function fetchMeta(): Promise<Meta> {
   return getJson<Meta>('/api/meta')
+}
+
+export function fetchInventoryHealth(): Promise<InventoryHealth> {
+  return getJson<InventoryHealth>('/api/inventory/health')
+}
+
+export function fetchDependencyImpact(id: string): Promise<DependencyImpact> {
+  return getJson<DependencyImpact>(`/api/items/${encodeURIComponent(id)}/impact`)
+}
+
+export function fetchChangeHistory(id: string): Promise<ChangeHistory> {
+  return getJson<ChangeHistory>(`/api/items/${encodeURIComponent(id)}/history`)
 }
 
 export function fetchItems(params: {

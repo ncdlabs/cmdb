@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import ipaddress
+import json
+import subprocess
 import threading
 import time
 from datetime import date, datetime, timezone
@@ -201,6 +204,10 @@ class CmdbStore:
                     if not isinstance(data, dict):
                         errors.append({"path": rel, "error": "root is not a mapping"})
                         continue
+                    data["_missing_fields"] = [
+                        field for field in ("id", "kind", "name", "status", "updated")
+                        if data.get(field) in (None, "")
+                    ]
                     item_id = str(data.get("id") or path.stem)
                     data = dict(data)
                     data.setdefault("id", item_id)
@@ -265,6 +272,215 @@ class CmdbStore:
                 "load_errors": list(self._load_errors),
                 "error_count": len(self._load_errors),
             }
+
+    def inventory_health(self) -> dict[str, Any]:
+        """Return non-blocking inventory quality and lifecycle findings."""
+        today = date.today()
+        findings: list[dict[str, Any]] = []
+        allowed_statuses = {"active", "deprecated", "planned", "unknown"}
+        allowed_kinds = set(KIND_DIRS)
+        with self._lock:
+            items = {key: dict(value) for key, value in self._items.items()}
+            load_errors = list(self._load_errors)
+
+        def add(code: str, severity: str, item_id: str | None, message: str) -> None:
+            findings.append({"code": code, "severity": severity, "item_id": item_id, "message": message})
+
+        env_ids: set[str] = set()
+        for key, item in items.items():
+            if item.get("kind") != "environment":
+                continue
+            env_ids.add(key)
+            if key.startswith("env-"):
+                env_ids.add(key[4:])
+            name = item.get("name")
+            if isinstance(name, str) and name.strip():
+                env_ids.add(name.strip().lower().replace(" ", "-"))
+        address_owners: dict[str, list[str]] = {}
+        for item_id, item in items.items():
+            missing_fields = set(item.get("_missing_fields") or [])
+            for field in ("id", "name", "kind", "status", "updated"):
+                if field in missing_fields or item.get(field) in (None, ""):
+                    add("missing_field", "error" if field in ("id", "kind", "name") else "warning", item_id, f"Missing required field: {field}")
+            if item.get("kind") not in allowed_kinds:
+                add("invalid_kind", "error", item_id, f"Unknown kind: {item.get('kind')}")
+            if item.get("status") not in allowed_statuses:
+                add("invalid_status", "warning", item_id, f"Unknown status: {item.get('status')}")
+            if item.get("kind") != "environment" and not item.get("owner"):
+                add("missing_owner", "warning", item_id, "No responsible owner is recorded")
+            if item.get("criticality") and str(item["criticality"]).lower() not in {"low", "medium", "high", "critical"}:
+                add("invalid_criticality", "warning", item_id, f"Unknown criticality: {item['criticality']}")
+            updated = item.get("updated")
+            if updated:
+                try:
+                    updated_date = date.fromisoformat(str(updated)[:10])
+                    if (today - updated_date).days > 365:
+                        add("stale_record", "warning", item_id, f"Last updated {(today - updated_date).days} days ago")
+                except ValueError:
+                    add("invalid_date", "warning", item_id, f"Invalid updated date: {updated}")
+            env = item.get("env")
+            if env and str(env) not in env_ids:
+                add("unknown_environment", "warning", item_id, f"Environment CI not found: {env}")
+            review_by = item.get("review_by")
+            if review_by:
+                try:
+                    review_date = date.fromisoformat(str(review_by)[:10])
+                    days_left = (review_date - today).days
+                    if days_left < 0:
+                        add("review_overdue", "warning", item_id, f"Inventory review was due {review_date.isoformat()}")
+                    elif days_left <= 30:
+                        add("review_due_soon", "info", item_id, f"Inventory review is due in {days_left} days ({review_date.isoformat()})")
+                except ValueError:
+                    add("invalid_date", "warning", item_id, f"Invalid review_by date: {review_by}")
+            end_of_life = item.get("end_of_life")
+            if end_of_life:
+                try:
+                    eol = date.fromisoformat(str(end_of_life)[:10])
+                    days_left = (eol - today).days
+                    if days_left < 0:
+                        add("past_end_of_life", "warning", item_id, f"End of life passed on {eol.isoformat()}")
+                    elif days_left <= 90:
+                        add("end_of_life_soon", "info", item_id, f"End of life is in {days_left} days ({eol.isoformat()})")
+                except ValueError:
+                    add("invalid_date", "warning", item_id, f"Invalid end_of_life date: {end_of_life}")
+            deps = item.get("depends_on") or []
+            if not isinstance(deps, list):
+                add("invalid_dependencies", "warning", item_id, "depends_on must be a list of CI ids")
+            else:
+                for dep in deps:
+                    if str(dep) not in items:
+                        add("missing_dependency", "warning", item_id, f"Referenced CI not found: {dep}")
+            addresses = item.get("addresses")
+            if isinstance(addresses, dict):
+                for key in ("ipv4", "ipv6", "mac"):
+                    raw = addresses.get(key)
+                    values = raw if isinstance(raw, list) else [raw]
+                    for value in values:
+                        if not isinstance(value, str) or not value.strip():
+                            continue
+                        normalized = value.strip().lower()
+                        if key in ("ipv4", "ipv6"):
+                            try:
+                                normalized = str(ipaddress.ip_interface(normalized).ip)
+                            except ValueError:
+                                pass
+                        address_owners.setdefault(f"{key}:{normalized}", []).append(item_id)
+        for address, owners in address_owners.items():
+            if len(set(owners)) > 1:
+                add("duplicate_address", "warning", None, f"{address.split(':', 1)[1]} appears on {', '.join(sorted(set(owners)))}")
+        for error in load_errors:
+            add("yaml_load_error", "error", None, f"{error.get('path')}: {error.get('error')}")
+        findings.sort(key=lambda f: ({"error": 0, "warning": 1, "info": 2}.get(f["severity"], 3), f.get("item_id") or "", f["code"]))
+        return {
+            "item_count": len(items),
+            "finding_count": len(findings),
+            "counts": {severity: sum(1 for row in findings if row["severity"] == severity) for severity in ("error", "warning", "info")},
+            "findings": findings,
+        }
+
+    def dependency_impact(self, item_id: str) -> dict[str, Any] | None:
+        """Return all transitive dependents, nearest first, protecting against cycles."""
+        with self._lock:
+            if item_id not in self._items:
+                return None
+            items = dict(self._items)
+            reverse = {key: list(value) for key, value in self._dependents.items()}
+        visited = {item_id}
+        frontier = [item_id]
+        levels: list[dict[str, Any]] = []
+        while frontier:
+            next_ids: list[str] = []
+            for current in frontier:
+                for dependent in reverse.get(current, []):
+                    if dependent not in visited and dependent in items:
+                        visited.add(dependent)
+                        next_ids.append(dependent)
+            if not next_ids:
+                break
+            next_ids = sorted(set(next_ids))
+            levels.append({"depth": len(levels) + 1, "items": [self._summary(items[key]) for key in next_ids]})
+            frontier = next_ids
+        impacted = [row for level in levels for row in level["items"]]
+        return {"id": item_id, "levels": levels, "impacted": impacted, "count": len(impacted)}
+
+    def _append_audit(self, item_id: str, source: str, before: dict[str, Any], after: dict[str, Any]) -> None:
+        fields = sorted(key for key in set(before) | set(after) if before.get(key) != after.get(key))
+        if not fields:
+            return
+        event = {
+            "id": item_id,
+            "date": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+            "author": source,
+            "message": source,
+            "source": "cmdb",
+            "fields": [{"field": key, "before": before.get(key), "after": after.get(key)} for key in fields],
+        }
+        audit_path = self.root / ".cmdb" / "history.jsonl"
+        try:
+            audit_path.parent.mkdir(parents=True, exist_ok=True)
+            with audit_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(event, ensure_ascii=False, separators=(",", ":"), default=str) + "\n")
+        except OSError:
+            # The underlying inventory write remains authoritative; Git history may still capture it.
+            return
+
+    def change_history(self, item_id: str, limit: int = 20) -> dict[str, Any]:
+        """Read semantic YAML field history from Git when inventory is versioned."""
+        with self._lock:
+            item = self._items.get(item_id)
+            rel = str(item.get("path") or "") if item else ""
+        if not item:
+            return {"available": False, "reason": "CI not found"}
+        if not rel or Path(rel).is_absolute() or ".." in Path(rel).parts:
+            return {"available": False, "reason": "Inventory path is unavailable"}
+        audit_entries: list[dict[str, Any]] = []
+        audit_path = self.root / ".cmdb" / "history.jsonl"
+        if audit_path.is_file():
+            try:
+                for line in audit_path.read_text(encoding="utf-8").splitlines():
+                    try:
+                        event = yaml.safe_load(line)
+                        if isinstance(event, dict) and event.get("id") == item_id:
+                            audit_entries.append(event)
+                    except yaml.YAMLError:
+                        continue
+            except OSError:
+                pass
+        try:
+            root = subprocess.run(["git", "-C", str(self.root), "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=3, check=True).stdout.strip()
+            repo_path = str((self.root / rel).resolve().relative_to(Path(root).resolve()))
+            log = subprocess.run(["git", "-C", root, "log", "--follow", f"--max-count={max(1, min(limit, 50))}", "--format=%H%x1f%aI%x1f%an%x1f%s", "--", repo_path], capture_output=True, text=True, timeout=5, check=True).stdout
+        except (OSError, subprocess.SubprocessError, ValueError):
+            if audit_entries:
+                return {"available": True, "reason": None, "entries": list(reversed(audit_entries[-limit:]))}
+            return {"available": False, "reason": "No app-recorded changes or accessible Git history for this CI"}
+        commits = []
+        for line in log.splitlines():
+            parts = line.split("\x1f", 3)
+            if len(parts) == 4:
+                commits.append({"commit": parts[0], "date": parts[1], "author": parts[2], "message": parts[3]})
+        entries: list[dict[str, Any]] = []
+        for index, commit in enumerate(commits):
+            current = self._git_yaml(root, f"{commit['commit']}:{repo_path}")
+            if current is None:
+                continue
+            parent = commits[index + 1]["commit"] if index + 1 < len(commits) else None
+            previous = self._git_yaml(root, f"{parent}:{repo_path}") if parent else None
+            before = previous or {}
+            changed = sorted(key for key in set(before) | set(current) if before.get(key) != current.get(key))
+            entries.append({**commit, "fields": [{"field": key, "before": before.get(key), "after": current.get(key)} for key in changed]})
+        merged = list(reversed(audit_entries[-limit:])) + entries
+        merged.sort(key=lambda entry: str(entry.get("date") or ""), reverse=True)
+        return {"available": bool(merged), "reason": None if merged else "No committed history found for this CI", "entries": merged[:limit]}
+
+    @staticmethod
+    def _git_yaml(repo: str, spec: str) -> dict[str, Any] | None:
+        try:
+            result = subprocess.run(["git", "-C", repo, "show", spec], capture_output=True, text=True, timeout=3, check=True)
+            value = yaml.safe_load(result.stdout) or {}
+            return value if isinstance(value, dict) else None
+        except (OSError, subprocess.SubprocessError, yaml.YAMLError):
+            return None
 
     def list_items(
         self,
@@ -442,6 +658,7 @@ class CmdbStore:
             if not isinstance(raw, dict):
                 raise ValueError(f"Inventory root is not a mapping: {rel}")
             doc = dict(raw)
+            before = dict(raw)
             if hardware:
                 doc["hardware"] = hardware
                 fields.append("hardware")
@@ -458,6 +675,7 @@ class CmdbStore:
             fields.append("updated")
             with path.open("w", encoding="utf-8") as handle:
                 yaml.safe_dump(doc, handle, sort_keys=False, default_flow_style=False)
+            self._append_audit(item_id, "SSH probe", before, doc)
             self.reload()
 
         return {
@@ -505,6 +723,7 @@ class CmdbStore:
             if not isinstance(raw, dict):
                 raise ValueError(f"Inventory root is not a mapping: {rel}")
             doc = dict(raw)
+            before = dict(raw)
             doc["status"] = "active"
             doc["updated"] = date.today().isoformat()
             notes = doc.get("notes")
@@ -539,6 +758,7 @@ class CmdbStore:
 
             with path.open("w", encoding="utf-8") as handle:
                 yaml.safe_dump(doc, handle, sort_keys=False, default_flow_style=False)
+            self._append_audit(item_id, "Confirm identity", before, doc)
             self.reload()
 
         probe_result: dict[str, Any] | None = None
@@ -704,6 +924,7 @@ class CmdbStore:
             if ipv6:
                 known_ips.add(ipv6)
             created.append({"id": item_id, "ip": primary, "path": f"servers/{item_id}.yaml"})
+            self._append_audit(item_id, "LAN discovery", {}, doc)
 
         if created:
             self.reload()

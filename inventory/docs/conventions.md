@@ -13,6 +13,16 @@
 
 - `id`, `kind`, `name`, `status`, `updated`
 - `status`: `active` | `deprecated` | `planned` | `unknown`
+- `owner`: recommended responsible team or person (all non-environment CIs)
+- Optional lifecycle metadata: `support_contact`, `criticality` (`low` | `medium` | `high` | `critical`), `review_by` (ISO date), and `end_of_life` (ISO date)
+
+```yaml
+owner: platform-ops
+support_contact: platform-ops@example.com
+criticality: high
+review_by: "2027-02-01"
+end_of_life: "2028-06-30"
+```
 
 ## OS field
 
@@ -171,6 +181,8 @@ ssh: ops@10.0.0.10
 5. Prefer static `os` / `hardware` / `k3s.desired` in YAML; do not auto-write live gauges into inventory.
 6. Separate physical `hardware.disks` from `hardware.filesystems`; do not overload mount lists as drive identity.
 7. Keep `k3s.desired` authoritative for intent; probes/API refresh may update `k3s.observed` only via deliberate inventory edits.
+8. Treat `owner`, `support_contact`, `criticality`, `review_by`, and `end_of_life` as plain operational metadata; never put credentials or secret values there.
+9. Inventory health warnings (including records older than 365 days) are advisory. Review and correct the source YAML; app-recorded actions are retained in `.cmdb/history.jsonl` on writable inventory volumes, while external edits require Git history to be available for change attribution.
 
 ## Application placement
 

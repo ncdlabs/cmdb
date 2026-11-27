@@ -241,6 +241,7 @@ code,
 
 .result-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 0;
   border-bottom: 1px solid var(--cmdb-border);
   background: #f6f8f7;
@@ -397,6 +398,34 @@ code,
   background: #e8ecea;
   color: var(--cmdb-unknown);
   border-color: var(--cmdb-border);
+}
+
+.health-severity {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  padding: 0.1rem 0.5rem;
+  border: 1px solid var(--cmdb-border);
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+
+.health-error {
+  color: var(--cmdb-danger);
+  background: #f6e4e4;
+  border-color: #e2b4b4;
+}
+
+.health-warning {
+  color: var(--cmdb-warn);
+  background: #f7ecd9;
+  border-color: #e2c48a;
+}
+
+.health-info {
+  color: var(--cmdb-unknown);
+  background: #e8ecea;
 }
 
 .placement-hint {

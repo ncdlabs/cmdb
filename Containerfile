@@ -22,7 +22,7 @@ WORKDIR /app
 
 COPY app/requirements.txt ./
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends openssh-client iputils-ping iproute2 openssl \
+    && apt-get install -y --no-install-recommends git openssh-client iputils-ping iproute2 openssl \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir -r requirements.txt
 
